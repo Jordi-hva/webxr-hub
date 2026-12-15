@@ -1,0 +1,1792 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>WebXR Visual Impairment Simulator — VR &amp; Passthrough</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0d131a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      color: #f0f4f8;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+    #desktop-hud {
+      position: fixed;
+      left: 16px;
+      bottom: 16px;
+      background: rgba(12, 18, 28, 0.84);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 12px;
+      padding: 12px 16px;
+      font-size: 13px;
+      line-height: 1.5;
+      pointer-events: none;
+      z-index: 10;
+      max-width: 490px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    }
+    #desktop-hud strong { color: #7dd3fc; }
+    #desktop-hud .hud-row { margin-top: 4px; color: #cbd5e1; font-size: 12px; }
+    #xr-enter-btn {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 12px 22px;
+      border: 1px solid #38bdf8;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.88);
+      color: #38bdf8;
+      font: bold 14px sans-serif;
+      letter-spacing: 0.6px;
+      cursor: pointer;
+      z-index: 999;
+      display: none;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+    }
+    #xr-enter-btn:hover { background: rgba(56, 189, 248, 0.22); }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.172.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.172.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="desktop-hud">
+    <div><strong>Visual Impairment Simulator</strong> &mdash; <span id="hud-mode">0: Normal Vision</span> (<span id="hud-sev">75%</span>)</div>
+    <div class="hud-row">Desktop: <strong>0–5</strong> Mode &bull; <strong>[ / ]</strong> Severity &bull; <strong>M</strong> Mute &bull; <strong>Drag</strong> Look &bull; <strong>Click</strong> UI</div>
+    <div class="hud-row">Quest 3: <strong>Left Hand</strong> Menu (with instant Passthrough) &bull; <strong>Right Trigger</strong> Select &bull; <strong>A/X</strong> Cycle</div>
+  </div>
+  <button id="xr-enter-btn">ENTER VR (WITH PASSTHROUGH SUPPORT)</button>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { VRButton } from 'three/addons/webxr/VRButton.js';
+    import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
+
+    // =========================================================================
+    // 1. EDUCATIONAL CONDITIONS DATA
+    // =========================================================================
+    const CONDITIONS = [
+      {
+        id: 0,
+        name: 'Normal Vision',
+        short: 'Normal',
+        color: '#38bdf8',
+        description:
+          'Clear central and peripheral vision with full color discrimination. Watch for 20 km/h cyclists on both red bike lanes (who do not stop for the light!) and 50 km/h right-hand-drive traffic.'
+      },
+      {
+        id: 1,
+        name: 'Cataracts',
+        short: 'Cataracts',
+        color: '#fbbf24',
+        description:
+          'Clouding of the lens causes a yellowish-brown tint, washed-out contrast, and milky sunlight glare. Judging the speed of distant approaching vehicles and reading bus/café signs becomes much harder.'
+      },
+      {
+        id: 2,
+        name: 'Macular Degeneration (AMD)',
+        short: 'AMD',
+        color: '#f87171',
+        description:
+          'Damage to the macula creates a central blind spot (scotoma) and wavy distortion locked to your gaze. Try eccentric viewing (looking slightly beside objects) to spot cyclists and read menus.'
+      },
+      {
+        id: 3,
+        name: 'Glaucoma',
+        short: 'Glaucoma',
+        color: '#a78bfa',
+        description:
+          'Progressive peripheral tunnel vision. Central reading stays sharp, but spotting 50 km/h cars and 20 km/h bicycles approaching from your left and right peripherals becomes dangerously difficult.'
+      },
+      {
+        id: 4,
+        name: 'Diabetic Retinopathy',
+        short: 'Retinopathy',
+        color: '#fb7185',
+        description:
+          'Damaged retinal vessels cause vitreous floaters and patchy blotches that dart and settle with your head movements, intermittently hiding oncoming cars, cyclists, curbs, and text.'
+      },
+      {
+        id: 5,
+        name: 'Deuteranopia',
+        short: 'Deuteranopia',
+        color: '#34d399',
+        description:
+          'Red-green color blindness (affects virtual 3D scene; Quest Passthrough camera feed cannot be color-remapped). Red and green hues collapse onto olive/yellow-brown tones.'
+      }
+    ];
+
+    const state = {
+      mode: 0,
+      severity: 0.75,
+      weights: [1, 0, 0, 0, 0, 0],
+      targetWeights: [1, 0, 0, 0, 0, 0],
+      isPresenting: false,
+      passthrough: false,
+      muted: false
+    };
+
+    const sharedColorBlindUniform = { value: 0.0 };
+
+    function makeColorBlindMaterial(mat) {
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uDeutAmount = sharedColorBlindUniform;
+        shader.fragmentShader = 'uniform float uDeutAmount;\n' + shader.fragmentShader;
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <dithering_fragment>',
+          `
+          #include <dithering_fragment>
+          if (uDeutAmount > 0.001) {
+            mat3 deutMat = mat3(
+              0.625, 0.700, 0.000,
+              0.375, 0.300, 0.300,
+              0.000, 0.000, 0.700
+            );
+            vec3 cb = deutMat * gl_FragColor.rgb;
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, cb, uDeutAmount);
+          }
+          `
+        );
+      };
+      mat.customProgramCacheKey = () => 'deut-stereo-safe-v1';
+      return mat;
+    }
+
+    // =========================================================================
+    // 2. RENDERER (alpha: true for seamless Passthrough), SCENE, RIG & CAMERA
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    renderer.xr.enabled = true;
+    renderer.setClearColor(0x8ecae6, 1);
+    document.body.appendChild(renderer.domElement);
+
+    const xrEnterBtn = document.getElementById('xr-enter-btn');
+    let fallbackVRButton = null;
+
+    if ('xr' in navigator) {
+      navigator.xr.isSessionSupported('immersive-ar').then((arSupported) => {
+        if (arSupported) {
+          xrEnterBtn.style.display = 'block';
+        } else {
+          fallbackVRButton = VRButton.createButton(renderer);
+          document.body.appendChild(fallbackVRButton);
+          fallbackVRButton.addEventListener('click', unlockAndStartAudio);
+        }
+      }).catch(() => {
+        fallbackVRButton = VRButton.createButton(renderer);
+        document.body.appendChild(fallbackVRButton);
+      });
+    } else {
+      fallbackVRButton = VRButton.createButton(renderer);
+      document.body.appendChild(fallbackVRButton);
+    }
+
+    const scene = new THREE.Scene();
+    const skyColor = new THREE.Color(0x8ecae6);
+    const streetFog = new THREE.FogExp2(0xb8d8e8, 0.0045);
+    scene.background = skyColor;
+    scene.fog = streetFog;
+
+    const envGroup = new THREE.Group();
+    scene.add(envGroup);
+
+    // Solid opaque 3D Sky Dome using standard MeshBasicMaterial (alpha = 1.0)
+    // so non-passthrough mode completely covers the passthrough feed above the horizon.
+    const skyDomeGeo = new THREE.SphereGeometry(95, 32, 16);
+    const skyDomeMat = makeColorBlindMaterial(
+      new THREE.MeshBasicMaterial({
+        color: 0x87ceeb,
+        side: THREE.BackSide,
+        depthWrite: false,
+        fog: false
+      })
+    );
+    const skyDome = new THREE.Mesh(skyDomeGeo, skyDomeMat);
+    skyDome.frustumCulled = false;
+    skyDome.renderOrder = -10;
+    envGroup.add(skyDome);
+
+    const SIDEWALK_TOP_Y = 0.14;
+    const BIKEPATH_TOP_Y = 0.04;
+
+    const playerRig = new THREE.Group();
+    playerRig.position.set(0, SIDEWALK_TOP_Y, 5.4);
+    scene.add(playerRig);
+
+    const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.05, 180);
+    camera.position.set(0, 1.65, 0);
+    playerRig.add(camera);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.07;
+    controls.target.set(0, 1.4, -2.0);
+    controls.maxPolarAngle = Math.PI * 0.85;
+    controls.minDistance = 0.5;
+    controls.maxDistance = 18;
+    controls.update();
+
+    // =========================================================================
+    // 2B. QUEST-3-FRIENDLY PROCEDURAL SPATIAL AUDIO SYSTEM
+    // =========================================================================
+    let audioListener = null;
+    let ambientAudio = null;
+    let audioStarted = false;
+    const audioBuffers = {};
+
+    function createSeamlessNoiseBuffer(ctx, durationSec, filterFn) {
+      const sampleRate = ctx.sampleRate;
+      const length = Math.floor(sampleRate * durationSec);
+      const buffer = ctx.createBuffer(1, length, sampleRate);
+      const data = buffer.getChannelData(0);
+
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < length; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + white * 0.029;
+        b1 = 0.985 * b1 + white * 0.032;
+        b2 = 0.950 * b2 + white * 0.048;
+        const pink = (b0 + b1 + b2 + white * 0.02) * 0.7;
+        data[i] = filterFn(pink, i, sampleRate, durationSec);
+      }
+
+      const fadeSamples = Math.floor(sampleRate * 0.08);
+      for (let i = 0; i < fadeSamples; i++) {
+        const t = i / fadeSamples;
+        const endIdx = length - fadeSamples + i;
+        const blended = data[i] * t + data[endIdx] * (1 - t);
+        data[i] = blended;
+        data[endIdx] = blended;
+      }
+      return buffer;
+    }
+
+    function initAudioSystem() {
+      try {
+        audioListener = new THREE.AudioListener();
+        camera.add(audioListener);
+        const ctx = audioListener.context;
+
+        audioBuffers.ambient = createSeamlessNoiseBuffer(ctx, 4.0, (pink, i, sr) => {
+          const breeze = 0.6 + 0.4 * Math.sin((2 * Math.PI * 0.25 * i) / sr);
+          return Math.tanh(pink * 1.4 * breeze) * 0.35;
+        });
+
+        ambientAudio = new THREE.Audio(audioListener);
+        ambientAudio.setBuffer(audioBuffers.ambient);
+        ambientAudio.setLoop(true);
+        ambientAudio.setVolume(0.14);
+
+        audioBuffers.car = createSeamlessNoiseBuffer(ctx, 2.0, (pink, i, sr) => {
+          const t = i / sr;
+          const hum = Math.sin(2 * Math.PI * 58 * t) * 0.14 + Math.sin(2 * Math.PI * 116 * t) * 0.06;
+          return Math.tanh((pink * 1.6 + hum) * 0.8) * 0.55;
+        });
+
+        audioBuffers.truck = createSeamlessNoiseBuffer(ctx, 2.0, (pink, i, sr) => {
+          const t = i / sr;
+          const rumble = Math.sin(2 * Math.PI * 41 * t) * 0.25 + Math.sin(2 * Math.PI * 82 * t) * 0.12;
+          return Math.tanh((pink * 1.9 + rumble) * 0.9) * 0.65;
+        });
+
+        let prevPink = 0;
+        audioBuffers.bike = createSeamlessNoiseBuffer(ctx, 1.5, (pink, i, sr) => {
+          const t = i / sr;
+          const high = pink - prevPink;
+          prevPink = pink;
+          const tick = 0.5 + 0.5 * Math.sin(2 * Math.PI * 8 * t);
+          return Math.tanh(high * 3.5 * tick) * 0.35;
+        });
+      } catch (e) {
+        console.warn('Web Audio unavailable:', e);
+      }
+    }
+
+    initAudioSystem();
+
+    function unlockAndStartAudio() {
+      if (!audioListener) return;
+      try {
+        const ctx = audioListener.context;
+        if (ctx.state === 'suspended') ctx.resume();
+        if (!audioStarted) {
+          audioStarted = true;
+          if (ambientAudio && !ambientAudio.isPlaying) ambientAudio.play();
+          for (const v of vehicles) {
+            if (v.sound && !v.sound.isPlaying) v.sound.play();
+          }
+        }
+      } catch (e) {
+        console.warn('Audio resume error:', e);
+      }
+    }
+
+    window.addEventListener('pointerdown', unlockAndStartAudio, { passive: true });
+    window.addEventListener('keydown', unlockAndStartAudio, { passive: true });
+    xrEnterBtn.addEventListener('click', unlockAndStartAudio);
+
+    // =========================================================================
+    // 3. STEREO-SAFE CAMERA-LOCKED VISUAL IMPAIRMENT VISOR (camera.add)
+    // =========================================================================
+    const visorGeo = new THREE.SphereGeometry(0.32, 48, 32);
+    const visorUniforms = {
+      uWeights: { value: [1, 0, 0, 0, 0, 0] },
+      uSeverity: { value: state.severity },
+      uTime: { value: 0 },
+      uFloaterOffset: { value: new THREE.Vector2(0, 0) }
+    };
+
+    const visorMat = new THREE.ShaderMaterial({
+      uniforms: visorUniforms,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      side: THREE.BackSide,
+      vertexShader: /* glsl */ `
+        varying vec3 vLocalPos;
+        void main() {
+          vLocalPos = position;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uWeights[6];
+        uniform float uSeverity;
+        uniform float uTime;
+        uniform vec2 uFloaterOffset;
+        varying vec3 vLocalPos;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float noise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i);
+          float b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0));
+          float d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        float fbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            v += a * noise(p);
+            p *= 2.05;
+            a *= 0.5;
+          }
+          return v;
+        }
+
+        void main() {
+          vec3 dir = normalize(vLocalPos);
+          vec2 ang = vec2(atan(dir.x, -dir.z), asin(clamp(dir.y, -0.999, 0.999)));
+          float r = length(ang);
+          if (dir.z > 0.15) discard;
+
+          vec3 outColor = vec3(0.0);
+          float outAlpha = 0.0;
+          float sev = clamp(uSeverity, 0.0, 1.0);
+
+          if (uWeights[1] > 0.001) {
+            float w = uWeights[1];
+            float glare = exp(-r * 2.4) * (0.28 + 0.35 * sev);
+            float milkyVeil = 0.22 + 0.42 * sev;
+            vec3 catColor = mix(vec3(0.76, 0.63, 0.36), vec3(0.95, 0.88, 0.68), glare);
+            float catAlpha = clamp(milkyVeil + glare * 0.45, 0.0, 0.86) * w;
+            outColor += catColor * catAlpha;
+            outAlpha += catAlpha;
+          }
+
+          if (uWeights[2] > 0.001) {
+            float w = uWeights[2];
+            float scotomaRadius = mix(0.06, 0.19, sev);
+            float wave = sin(ang.x * 42.0 + sin(ang.y * 34.0 + uTime * 1.4) * 1.8)
+                       * cos(ang.y * 40.0 + uTime * 1.1);
+            float distortedR = r + wave * 0.018 * sev;
+            float core = 1.0 - smoothstep(scotomaRadius * 0.35, scotomaRadius * 1.25, distortedR);
+            float ring = smoothstep(scotomaRadius * 0.6, scotomaRadius * 1.1, r)
+                       * (1.0 - smoothstep(scotomaRadius * 1.1, scotomaRadius * 2.1, r));
+            float rippleVis = abs(wave) * ring * (0.35 + 0.45 * sev);
+            vec3 amdColor = mix(vec3(0.14, 0.11, 0.10), vec3(0.32, 0.28, 0.24), rippleVis);
+            float amdAlpha = clamp(core * (0.65 + 0.32 * sev) + rippleVis * 0.55, 0.0, 0.96) * w;
+            outColor += amdColor * amdAlpha;
+            outAlpha += amdAlpha;
+          }
+
+          if (uWeights[3] > 0.001) {
+            float w = uWeights[3];
+            float tunnelInner = mix(0.62, 0.08, sev);
+            float tunnelOuter = tunnelInner + mix(0.22, 0.12, sev);
+            float vignette = smoothstep(tunnelInner, tunnelOuter, r);
+            vec3 glaucColor = vec3(0.0, 0.0, 0.0);
+            float glaucAlpha = vignette * w;
+            outColor += glaucColor * glaucAlpha;
+            outAlpha += glaucAlpha;
+          }
+
+          if (uWeights[4] > 0.001) {
+            float w = uWeights[4];
+            vec2 gentleDrift = vec2(sin(uTime * 0.65) * 0.04, cos(uTime * 0.52) * 0.032);
+            vec2 uv1 = ang + gentleDrift + uFloaterOffset * 0.9;
+            vec2 uv2 = ang - gentleDrift * 1.3 + uFloaterOffset * 1.65;
+
+            float n1 = fbm(uv1 * 6.5 + vec2(3.1, 7.4));
+            float n2 = fbm(uv2 * 11.0 + vec2(9.2, 1.7));
+            float threshold = mix(0.66, 0.43, sev);
+            float blotch = smoothstep(threshold, threshold + 0.14, n1);
+            float floater = smoothstep(0.68 - 0.12 * sev, 0.78, n2) * 0.78;
+            float haze = smoothstep(0.50, 0.75, n1) * (0.20 + 0.28 * sev);
+            float retAlpha = clamp((blotch * 0.85 + floater * 0.65 + haze), 0.0, 0.92) * w;
+            vec3 retColor = mix(vec3(0.22, 0.12, 0.10), vec3(0.03, 0.02, 0.02), blotch);
+            outColor += retColor * retAlpha;
+            outAlpha += retAlpha;
+          }
+
+          if (outAlpha < 0.002) discard;
+          float finalAlpha = clamp(outAlpha, 0.0, 1.0);
+          gl_FragColor = vec4(outColor / max(outAlpha, 0.0001), finalAlpha);
+        }
+      `
+    });
+
+    const visorMesh = new THREE.Mesh(visorGeo, visorMat);
+    visorMesh.renderOrder = 9999;
+    visorMesh.frustumCulled = false;
+    camera.add(visorMesh);
+
+    // =========================================================================
+    // 4. LIGHTING
+    // =========================================================================
+    const hemiLight = new THREE.HemisphereLight(0xdff2ff, 0x4f772d, 0.8);
+    scene.add(hemiLight);
+
+    const sunLight = new THREE.DirectionalLight(0xfff5e0, 2.2);
+    sunLight.position.set(16, 24, 14);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(2048, 2048);
+    sunLight.shadow.camera.near = 1;
+    sunLight.shadow.camera.far = 75;
+    sunLight.shadow.camera.left = -28;
+    sunLight.shadow.camera.right = 28;
+    sunLight.shadow.camera.top = 28;
+    sunLight.shadow.camera.bottom = -28;
+    sunLight.shadow.bias = -0.0005;
+    scene.add(sunLight);
+
+    // =========================================================================
+    // 5. ROAD LAYOUT: BIKE LANE - VEHICLE LANE - VEHICLE LANE - BIKE LANE (RHD)
+    // =========================================================================
+    const teleportables = [];
+    const STREET_LENGTH = 150;
+
+    function createCanvasSign(width, height, drawFn) {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      drawFn(ctx, width, height);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      return tex;
+    }
+
+    const grassTex = createCanvasSign(256, 256, (ctx, w, h) => {
+      ctx.fillStyle = '#4f8f38';
+      ctx.fillRect(0, 0, w, h);
+      for (let i = 0; i < 1800; i++) {
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(110, 175, 68, 0.35)' : 'rgba(48, 96, 32, 0.35)';
+        ctx.fillRect(Math.random() * w, Math.random() * h, 2, 5);
+      }
+    });
+    grassTex.wrapS = THREE.RepeatWrapping;
+    grassTex.wrapT = THREE.RepeatWrapping;
+    grassTex.repeat.set(45, 45);
+
+    const grassMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ map: grassTex, roughness: 0.95 }));
+    const grassGround = new THREE.Mesh(new THREE.PlaneGeometry(180, 120), grassMat);
+    grassGround.rotation.x = -Math.PI / 2;
+    grassGround.position.set(0, -0.04, -4);
+    grassGround.receiveShadow = true;
+    envGroup.add(grassGround);
+    teleportables.push(grassGround);
+
+    const roadMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x2c3038, roughness: 0.9 }));
+    const road = new THREE.Mesh(new THREE.PlaneGeometry(STREET_LENGTH, 7.0), roadMat);
+    road.rotation.x = -Math.PI / 2;
+    road.position.set(0, 0.0, -1.6);
+    road.receiveShadow = true;
+    envGroup.add(road);
+    teleportables.push(road);
+
+    const stripeMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.6 }));
+
+    for (let x = -70; x <= 70; x += 4.5) {
+      if (Math.abs(x) < 3.5) continue;
+      const dash = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.012, 0.14), stripeMat);
+      dash.position.set(x, 0.006, -1.6);
+      envGroup.add(dash);
+    }
+
+    for (let i = -3; i <= 3; i++) {
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(3.6, 0.015, 0.52), stripeMat);
+      stripe.position.set(0, 0.01, -1.6 + i * 0.92);
+      stripe.receiveShadow = true;
+      envGroup.add(stripe);
+    }
+
+    const nearLaneStopLine = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.015, 3.1), stripeMat);
+    nearLaneStopLine.position.set(-2.8, 0.01, 0.15);
+    envGroup.add(nearLaneStopLine);
+
+    const farLaneStopLine = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.015, 3.1), stripeMat);
+    farLaneStopLine.position.set(2.8, 0.01, -3.35);
+    envGroup.add(farLaneStopLine);
+
+    const bikeLaneMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xb13e34, roughness: 0.85 }));
+
+    const nearBikeLane = new THREE.Mesh(new THREE.BoxGeometry(STREET_LENGTH, 0.08, 1.8), bikeLaneMat);
+    nearBikeLane.position.set(0, 0.0, 3.1);
+    nearBikeLane.receiveShadow = true;
+    envGroup.add(nearBikeLane);
+    teleportables.push(nearBikeLane);
+
+    const farBikeLane = new THREE.Mesh(new THREE.BoxGeometry(STREET_LENGTH, 0.08, 1.8), bikeLaneMat);
+    farBikeLane.position.set(0, 0.0, -6.3);
+    farBikeLane.receiveShadow = true;
+    envGroup.add(farBikeLane);
+    teleportables.push(farBikeLane);
+
+    const curbEdgeMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.8 }));
+    for (const cz of [2.05, -5.25]) {
+      const continuousCurb = new THREE.Mesh(new THREE.BoxGeometry(STREET_LENGTH, 0.12, 0.3), curbEdgeMat);
+      continuousCurb.position.set(0, 0.04, cz);
+      continuousCurb.receiveShadow = true;
+      envGroup.add(continuousCurb);
+    }
+
+    const sidewalkMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xd5cfc2, roughness: 0.85 }));
+    const nearSidewalk = new THREE.Mesh(new THREE.BoxGeometry(STREET_LENGTH, 0.18, 10.0), sidewalkMat);
+    nearSidewalk.position.set(0, 0.05, 9.0);
+    nearSidewalk.receiveShadow = true;
+    envGroup.add(nearSidewalk);
+    teleportables.push(nearSidewalk);
+
+    const farSidewalk = new THREE.Mesh(new THREE.BoxGeometry(STREET_LENGTH, 0.18, 14.0), sidewalkMat);
+    farSidewalk.position.set(0, 0.05, -14.2);
+    farSidewalk.receiveShadow = true;
+    envGroup.add(farSidewalk);
+    teleportables.push(farSidewalk);
+
+    const tactileMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.7 }));
+    const nearTactile = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.02, 0.42), tactileMat);
+    nearTactile.position.set(0, SIDEWALK_TOP_Y + 0.01, 4.25);
+    envGroup.add(nearTactile);
+
+    const farTactile = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.02, 0.42), tactileMat);
+    farTactile.position.set(0, SIDEWALK_TOP_Y + 0.01, -7.45);
+    envGroup.add(farTactile);
+
+    // =========================================================================
+    // 5A. FAR SIDE: SUNRISE CAFÉ & TERRACE
+    // =========================================================================
+    const patioMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xd6bfa3, roughness: 0.8 }));
+    const PATIO_HEIGHT = 0.45;
+    const PATIO_TOP_Y = SIDEWALK_TOP_Y + PATIO_HEIGHT;
+    const patioDeck = new THREE.Mesh(new THREE.BoxGeometry(10, PATIO_HEIGHT, 7), patioMat);
+    patioDeck.position.set(2.2, SIDEWALK_TOP_Y + PATIO_HEIGHT / 2, -13.0);
+    patioDeck.castShadow = true;
+    patioDeck.receiveShadow = true;
+    envGroup.add(patioDeck);
+    teleportables.push(patioDeck);
+
+    for (let s = 0; s < 3; s++) {
+      const stepH = 0.15;
+      const step = new THREE.Mesh(new THREE.BoxGeometry(3.2, stepH, 0.42), patioMat);
+      step.position.set(0.2, SIDEWALK_TOP_Y + stepH / 2 + s * stepH, -9.2 + (2 - s) * 0.42);
+      step.castShadow = true;
+      step.receiveShadow = true;
+      envGroup.add(step);
+
+      const nosing = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.02, 0.06), tactileMat);
+      nosing.position.set(0.2, SIDEWALK_TOP_Y + stepH + s * stepH + 0.01, -9.2 + (2 - s) * 0.42 + 0.18);
+      envGroup.add(nosing);
+    }
+
+    const brickMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xb55d4c, roughness: 0.85 }));
+    const building = new THREE.Mesh(new THREE.BoxGeometry(12, 5.5, 4), brickMat);
+    building.position.set(2.5, SIDEWALK_TOP_Y + 2.75, -18.5);
+    building.castShadow = true;
+    building.receiveShadow = true;
+    envGroup.add(building);
+
+    for (let i = 0; i < 8; i++) {
+      const awningMat = makeColorBlindMaterial(
+        new THREE.MeshStandardMaterial({ color: i % 2 === 0 ? 0xdc2626 : 0xf8fafc, roughness: 0.6 })
+      );
+      const slat = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.1, 1.8), awningMat);
+      slat.position.set(-1.35 + i * 1.1, SIDEWALK_TOP_Y + 3.0, -15.8);
+      slat.rotation.x = 0.25;
+      slat.castShadow = true;
+      envGroup.add(slat);
+    }
+
+    const woodMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.7 }));
+    const redMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.4 }));
+    const greenMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x22c55e, roughness: 0.4 }));
+    const blueMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.3 }));
+    const orangeMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.4 }));
+    const yellowMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.4 }));
+
+    function createCafeTable(x, z) {
+      const g = new THREE.Group();
+      const top = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.05, 24), woodMat);
+      top.position.y = 0.75;
+      top.castShadow = true;
+      top.receiveShadow = true;
+      g.add(top);
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.75, 12), roadMat);
+      leg.position.y = 0.375;
+      leg.castShadow = true;
+      g.add(leg);
+
+      const appleRed = new THREE.Mesh(new THREE.SphereGeometry(0.065, 16, 12), redMat);
+      appleRed.position.set(-0.15, 0.83, 0.1);
+      g.add(appleRed);
+      const appleGreen = new THREE.Mesh(new THREE.SphereGeometry(0.065, 16, 12), greenMat);
+      appleGreen.position.set(0.02, 0.83, 0.16);
+      g.add(appleGreen);
+      const mug = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.045, 0.11, 14), blueMat);
+      mug.position.set(0.18, 0.83, -0.08);
+      g.add(mug);
+
+      g.position.set(x, PATIO_TOP_Y, z);
+      envGroup.add(g);
+    }
+    createCafeTable(1.2, -12.0);
+    createCafeTable(4.2, -12.5);
+
+    // =========================================================================
+    // 5B. NEAR SIDE: FARMERS' MARKET STALL & BUS STOP SHELTER
+    // =========================================================================
+    const marketGroup = new THREE.Group();
+    marketGroup.position.set(2.8, SIDEWALK_TOP_Y, 9.2);
+    marketGroup.rotation.y = Math.PI;
+
+    const counter = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.95, 1.1), woodMat);
+    counter.position.y = 0.475;
+    counter.castShadow = true;
+    counter.receiveShadow = true;
+    marketGroup.add(counter);
+
+    for (const px of [-1.75, 1.75]) {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.5, 10), woodMat);
+      post.position.set(px, 1.25, -0.4);
+      marketGroup.add(post);
+    }
+    for (let i = 0; i < 6; i++) {
+      const mRoofMat = makeColorBlindMaterial(
+        new THREE.MeshStandardMaterial({ color: i % 2 === 0 ? 0x16a34a : 0xf8fafc, roughness: 0.6 })
+      );
+      const slat = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.08, 1.8), mRoofMat);
+      slat.position.set(-1.7 + i * 0.68, 2.55, 0.0);
+      slat.rotation.x = -0.22;
+      slat.castShadow = true;
+      marketGroup.add(slat);
+    }
+
+    const fruitMats = [redMat, greenMat, orangeMat, yellowMat];
+    fruitMats.forEach((fMat, idx) => {
+      const crate = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.18, 0.65), woodMat);
+      crate.position.set(-1.35 + idx * 0.9, 1.04, 0.1);
+      marketGroup.add(crate);
+      for (let f = 0; f < 4; f++) {
+        const fruit = new THREE.Mesh(new THREE.SphereGeometry(0.095, 12, 10), fMat);
+        fruit.position.set(-1.5 + idx * 0.9 + (f % 2) * 0.24, 1.18, -0.02 + Math.floor(f / 2) * 0.24);
+        marketGroup.add(fruit);
+      }
+    });
+
+    const marketSignTex = createCanvasSign(512, 160, (ctx, w, h) => {
+      ctx.fillStyle = '#14532d';
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 8;
+      ctx.strokeRect(8, 8, w - 16, h - 16);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 42px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('GREENWOOD MARKET', w / 2, 72);
+      ctx.fillStyle = '#bbf7d0';
+      ctx.font = '26px sans-serif';
+      ctx.fillText('Fresh Apples • Oranges • Lemons', w / 2, 122);
+    });
+    const mBoard = new THREE.Mesh(
+      new THREE.BoxGeometry(2.8, 0.72, 0.06),
+      makeColorBlindMaterial(new THREE.MeshStandardMaterial({ map: marketSignTex }))
+    );
+    mBoard.position.set(0, 2.95, 0.2);
+    marketGroup.add(mBoard);
+    envGroup.add(marketGroup);
+
+    const busGroup = new THREE.Group();
+    busGroup.position.set(-3.4, SIDEWALK_TOP_Y, 9.0);
+    busGroup.rotation.y = Math.PI;
+    const busBack = new THREE.Mesh(
+      new THREE.BoxGeometry(2.8, 2.3, 0.08),
+      makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, transparent: true, opacity: 0.65 }))
+    );
+    busBack.position.set(0, 1.15, -0.5);
+    busGroup.add(busBack);
+    const busRoof = new THREE.Mesh(new THREE.BoxGeometry(3.0, 0.1, 1.4), curbEdgeMat);
+    busRoof.position.set(0, 2.35, 0.0);
+    busRoof.castShadow = true;
+    busGroup.add(busRoof);
+    const busBench = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.1, 0.5), woodMat);
+    busBench.position.set(0, 0.48, -0.15);
+    busGroup.add(busBench);
+
+    const busTex = createCanvasSign(512, 640, (ctx, w, h) => {
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#1d4ed8';
+      ctx.fillRect(0, 0, w, 110);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 46px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('BUS 42 — CENTER', w / 2, 72);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.textAlign = 'left';
+      const times = [
+        '09:05  Central Station',
+        '09:20  Oakwood Market',
+        '09:35  City Hospital',
+        '09:50  University Campus',
+        '10:05  Central Station'
+      ];
+      times.forEach((t, i) => {
+        ctx.fillText(t, 44, 190 + i * 64);
+      });
+      ctx.fillStyle = '#dc2626';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.fillText('Watch for cyclists on red path!', 44, 560);
+    });
+    const busSign = new THREE.Mesh(
+      new THREE.BoxGeometry(0.9, 1.1, 0.06),
+      makeColorBlindMaterial(new THREE.MeshStandardMaterial({ map: busTex }))
+    );
+    busSign.position.set(1.85, 1.5, 0.2);
+    busGroup.add(busSign);
+    envGroup.add(busGroup);
+
+    // =========================================================================
+    // 5C. HIGH-CONTRAST SIGNS & DUAL PEDESTRIAN TRAFFIC SIGNALS
+    // =========================================================================
+    function createSignPost(x, y, z, w, h, tex, rotY = 0) {
+      const group = new THREE.Group();
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, y, 10), curbEdgeMat);
+      pole.position.y = y / 2;
+      pole.castShadow = true;
+      group.add(pole);
+
+      const boardMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ map: tex, roughness: 0.4 }));
+      const board = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.05), boardMat);
+      board.position.y = y;
+      board.castShadow = true;
+      group.add(board);
+
+      group.position.set(x, SIDEWALK_TOP_Y, z);
+      group.rotation.y = rotY;
+      envGroup.add(group);
+    }
+
+    const streetTex = createCanvasSign(512, 192, (ctx, w, h) => {
+      ctx.fillStyle = '#065f46';
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 8;
+      ctx.strokeRect(10, 10, w - 20, h - 20);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 46px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('OAKWOOD AVE', w / 2, 82);
+      ctx.font = 'bold 34px sans-serif';
+      ctx.fillStyle = '#d1fae5';
+      ctx.fillText('& 4TH STREET', w / 2, 138);
+    });
+    createSignPost(-3.6, 2.5, -7.8, 1.5, 0.56, streetTex, 0.25);
+
+    const cautionTex = createCanvasSign(512, 256, (ctx, w, h) => {
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = '#111827';
+      ctx.lineWidth = 14;
+      ctx.strokeRect(12, 12, w - 24, h - 24);
+      ctx.fillStyle = '#111827';
+      ctx.font = 'bold 54px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('CAUTION', w / 2, 105);
+      ctx.font = 'bold 42px sans-serif';
+      ctx.fillText('3 STEPS AHEAD', w / 2, 180);
+    });
+    createSignPost(-1.8, 1.35, -7.9, 0.95, 0.48, cautionTex, 0.1);
+
+    const menuTex = createCanvasSign(512, 640, (ctx, w, h) => {
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 16;
+      ctx.strokeRect(8, 8, w - 16, h - 16);
+      ctx.fillStyle = '#fde68a';
+      ctx.font = 'bold 48px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('SUNRISE CAFÉ', w / 2, 85);
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(50, 110, w - 100, 4);
+
+      const items = [
+        ['Espresso', '$3.00'],
+        ['Cappuccino', '$4.20'],
+        ['Green Tea', '$2.80'],
+        ['Red Berry Tart', '$4.50'],
+        ['Croissant', '$3.25'],
+        ['Fresh Orange Juice', '$3.75']
+      ];
+      ctx.textAlign = 'left';
+      items.forEach(([item, price], idx) => {
+        const yy = 185 + idx * 62;
+        ctx.fillStyle = idx === 2 ? '#4ade80' : idx === 3 ? '#f87171' : '#f8fafc';
+        ctx.font = '32px sans-serif';
+        ctx.fillText(item, 48, yy);
+        ctx.textAlign = 'right';
+        ctx.fillText(price, w - 48, yy);
+        ctx.textAlign = 'left';
+      });
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '20px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Allergy Notice: Contains nuts & dairy', w / 2, 585);
+    });
+    createSignPost(2.8, 1.8, -9.8, 1.1, 1.35, menuTex, -0.2);
+
+    const redLampMat = makeColorBlindMaterial(new THREE.MeshBasicMaterial({ color: 0xff2222 }));
+    const greenLampMat = makeColorBlindMaterial(new THREE.MeshBasicMaterial({ color: 0x0b3314 }));
+
+    function createPedestrianSignal(x, z, rotY) {
+      const sig = new THREE.Group();
+      sig.position.set(x, SIDEWALK_TOP_Y, z);
+      sig.rotation.y = rotY;
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 3.2, 12), curbEdgeMat);
+      pole.position.y = 1.6;
+      sig.add(pole);
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.95, 0.35), roadMat);
+      box.position.y = 2.9;
+      sig.add(box);
+      const rLamp = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), redLampMat);
+      rLamp.position.set(0, 3.12, 0.16);
+      sig.add(rLamp);
+      const gLamp = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), greenLampMat);
+      gLamp.position.set(0, 2.68, 0.16);
+      sig.add(gLamp);
+      envGroup.add(sig);
+    }
+    createPedestrianSignal(3.2, -7.6, 0);
+    createPedestrianSignal(-3.2, 4.4, Math.PI);
+
+    // =========================================================================
+    // 5D. RIGHT-HAND-DRIVE TRAFFIC (~50 km/h) & NON-STOP NL CYCLISTS (~20 km/h)
+    // =========================================================================
+    function createCarMesh(colorHex) {
+      const g = new THREE.Group();
+      const bMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.3 }));
+      const body = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.82, 1.6), bMat);
+      body.position.y = 0.62;
+      body.castShadow = true;
+      g.add(body);
+      const cabin = new THREE.Mesh(
+        new THREE.BoxGeometry(1.75, 0.62, 1.38),
+        makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.25 }))
+      );
+      cabin.position.set(-0.15, 1.32, 0);
+      cabin.castShadow = true;
+      g.add(cabin);
+      for (const wx of [-1.05, 1.05]) {
+        for (const wz of [-0.8, 0.8]) {
+          const w = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.2, 14), roadMat);
+          w.rotation.x = Math.PI / 2;
+          w.position.set(wx, 0.32, wz);
+          g.add(w);
+        }
+      }
+      return g;
+    }
+
+    function createPickupMesh(colorHex) {
+      const g = new THREE.Group();
+      const bMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.4 }));
+      const chassis = new THREE.Mesh(new THREE.BoxGeometry(4.4, 0.7, 1.75), bMat);
+      chassis.position.y = 0.68;
+      chassis.castShadow = true;
+      g.add(chassis);
+      const cab = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.85, 1.65), bMat);
+      cab.position.set(0.75, 1.42, 0);
+      cab.castShadow = true;
+      g.add(cab);
+      const bed = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.25, 1.55), roadMat);
+      bed.position.set(-1.05, 1.05, 0);
+      g.add(bed);
+      for (const wx of [-1.4, 1.4]) {
+        for (const wz of [-0.88, 0.88]) {
+          const w = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.24, 14), roadMat);
+          w.rotation.x = Math.PI / 2;
+          w.position.set(wx, 0.38, wz);
+          g.add(w);
+        }
+      }
+      return g;
+    }
+
+    function createTruckMesh() {
+      const g = new THREE.Group();
+      const cabMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xea580c, roughness: 0.4 }));
+      const boxMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.5 }));
+      const cab = new THREE.Mesh(new THREE.BoxGeometry(1.9, 2.1, 2.0), cabMat);
+      cab.position.set(2.3, 1.45, 0);
+      cab.castShadow = true;
+      g.add(cab);
+      const cargo = new THREE.Mesh(new THREE.BoxGeometry(4.8, 2.55, 2.15), boxMat);
+      cargo.position.set(-1.15, 1.78, 0);
+      cargo.castShadow = true;
+      g.add(cargo);
+      for (const wx of [-2.5, -0.6, 2.3]) {
+        for (const wz of [-1.05, 1.05]) {
+          const w = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.44, 0.28, 14), roadMat);
+          w.rotation.x = Math.PI / 2;
+          w.position.set(wx, 0.44, wz);
+          g.add(w);
+        }
+      }
+      return g;
+    }
+
+    function createBicycleMesh(frameColor) {
+      const g = new THREE.Group();
+      const fMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: frameColor, roughness: 0.35 }));
+      const wheelMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.7 }));
+      for (const wx of [-0.55, 0.55]) {
+        const tire = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.04, 8, 18), wheelMat);
+        tire.position.set(wx, 0.34, 0);
+        g.add(tire);
+      }
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.07, 0.07), fMat);
+      frame.position.set(0, 0.62, 0);
+      frame.rotation.z = 0.15;
+      g.add(frame);
+      const riderTorso = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.16, 0.14, 0.62, 10),
+        makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.6 }))
+      );
+      riderTorso.position.set(-0.08, 1.15, 0);
+      riderTorso.rotation.z = -0.25;
+      riderTorso.castShadow = true;
+      g.add(riderTorso);
+      const riderHead = new THREE.Mesh(
+        new THREE.SphereGeometry(0.14, 12, 10),
+        makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0xfdba74, roughness: 0.5 }))
+      );
+      riderHead.position.set(0.05, 1.56, 0);
+      g.add(riderHead);
+      return g;
+    }
+
+    const CAR_SPEED = 13.9;
+    const BIKE_SPEED = 5.56;
+    const WRAP_HALF = 72;
+
+    const vehicles = [];
+    function spawnVehicle(mesh, dir, laneZ, x, maxSpeed, halfLen, stopLineX, vehicleType) {
+      const isBike = vehicleType === 'bike';
+      mesh.position.set(x, isBike ? BIKEPATH_TOP_Y : 0, laneZ);
+      if (dir < 0) mesh.rotation.y = Math.PI;
+      envGroup.add(mesh);
+
+      let sound = null;
+      if (audioListener && audioBuffers[vehicleType]) {
+        try {
+          sound = new THREE.PositionalAudio(audioListener);
+          sound.setBuffer(audioBuffers[vehicleType]);
+          sound.setLoop(true);
+          sound.panner.panningModel = 'equalpower';
+          sound.setRefDistance(isBike ? 2.5 : 4.5);
+          sound.setMaxDistance(isBike ? 18 : 48);
+          sound.setRolloffFactor(1.4);
+          sound.setVolume(isBike ? 0.055 : vehicleType === 'truck' ? 0.42 : 0.30);
+          mesh.add(sound);
+        } catch (e) {
+          sound = null;
+        }
+      }
+
+      vehicles.push({
+        mesh,
+        dir,
+        laneZ,
+        x,
+        speed: maxSpeed,
+        maxSpeed,
+        halfLen,
+        stopLineX,
+        isBike,
+        vehicleType,
+        sound
+      });
+    }
+
+    spawnVehicle(createCarMesh(0x2563eb), 1, 0.15, -58, CAR_SPEED, 1.75, -2.8, 'car');
+    spawnVehicle(createPickupMesh(0x16a34a), 1, 0.15, -26, CAR_SPEED, 2.25, -2.8, 'car');
+    spawnVehicle(createTruckMesh(), 1, 0.15, 14, CAR_SPEED * 0.92, 3.55, -2.8, 'truck');
+    spawnVehicle(createCarMesh(0xdc2626), 1, 0.15, 46, CAR_SPEED, 1.75, -2.8, 'car');
+
+    spawnVehicle(createCarMesh(0xeab308), -1, -3.35, 58, CAR_SPEED, 1.75, 2.8, 'car');
+    spawnVehicle(createTruckMesh(), -1, -3.35, 24, CAR_SPEED * 0.92, 3.55, 2.8, 'truck');
+    spawnVehicle(createCarMesh(0x94a3b8), -1, -3.35, -16, CAR_SPEED, 1.75, 2.8, 'car');
+    spawnVehicle(createPickupMesh(0x7c3aed), -1, -3.35, -48, CAR_SPEED, 2.25, 2.8, 'car');
+
+    spawnVehicle(createBicycleMesh(0xfacc15), 1, 3.1, -48, BIKE_SPEED, 0.95, 0, 'bike');
+    spawnVehicle(createBicycleMesh(0x06b6d4), 1, 3.1, -18, BIKE_SPEED * 1.08, 0.95, 0, 'bike');
+    spawnVehicle(createBicycleMesh(0xf43f5e), 1, 3.1, 16, BIKE_SPEED * 0.95, 0.95, 0, 'bike');
+    spawnVehicle(createBicycleMesh(0x10b981), 1, 3.1, 46, BIKE_SPEED, 0.95, 0, 'bike');
+
+    spawnVehicle(createBicycleMesh(0x22c55e), -1, -6.3, 48, BIKE_SPEED, 0.95, 0, 'bike');
+    spawnVehicle(createBicycleMesh(0xa855f7), -1, -6.3, 18, BIKE_SPEED * 1.05, 0.95, 0, 'bike');
+    spawnVehicle(createBicycleMesh(0xf97316), -1, -6.3, -16, BIKE_SPEED * 0.95, 0.95, 0, 'bike');
+    spawnVehicle(createBicycleMesh(0x3b82f6), -1, -6.3, -46, BIKE_SPEED, 0.95, 0, 'bike');
+
+    const trunkMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.9 }));
+    const foliageMat = makeColorBlindMaterial(new THREE.MeshStandardMaterial({ color: 0x2f855a, roughness: 0.8 }));
+    for (const tx of [-28, -14, -7, 8, 18, 32]) {
+      for (const tz of [-10.0, 10.8]) {
+        const tree = new THREE.Group();
+        const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.25, 2.2, 10), trunkMat);
+        trunk.position.y = 1.1;
+        trunk.castShadow = true;
+        tree.add(trunk);
+        const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(1.35, 1), foliageMat);
+        crown.position.y = 2.8;
+        crown.castShadow = true;
+        tree.add(crown);
+        tree.position.set(tx, SIDEWALK_TOP_Y, tz);
+        envGroup.add(tree);
+      }
+    }
+
+    // =========================================================================
+    // 6. INTERACTIVE 3D MENU PANEL + SEAMLESS PASSTHROUGH TOGGLE
+    // =========================================================================
+    const uiCanvas = document.createElement('canvas');
+    uiCanvas.width = 1024;
+    uiCanvas.height = 768;
+    const uiCtx = uiCanvas.getContext('2d');
+    const uiTexture = new THREE.CanvasTexture(uiCanvas);
+    uiTexture.colorSpace = THREE.SRGBColorSpace;
+    uiTexture.anisotropy = 4;
+
+    const uiPanelGeo = new THREE.PlaneGeometry(1.28, 0.96);
+    const uiPanelMat = new THREE.MeshBasicMaterial({ map: uiTexture, transparent: true, side: THREE.DoubleSide });
+    const uiPanel = new THREE.Mesh(uiPanelGeo, uiPanelMat);
+
+    function placeMenuOnDesktop() {
+      scene.add(uiPanel);
+      uiPanel.position.set(-2.0, SIDEWALK_TOP_Y + 1.55, 4.6);
+      uiPanel.rotation.set(0, 0.52, 0);
+      uiPanel.scale.setScalar(1.0);
+    }
+
+    function attachMenuToLeftController(controller) {
+      controller.add(uiPanel);
+      uiPanel.position.set(0.05, 0.14, -0.05);
+      uiPanel.rotation.set(-0.62, 0.22, 0);
+      uiPanel.scale.setScalar(0.24);
+    }
+
+    placeMenuOnDesktop();
+
+    const PASSTHROUGH_BTN = { x: 670, y: 24, w: 312, h: 62 };
+
+    const UI_BUTTONS = CONDITIONS.map((c, i) => {
+      const col = i % 2;
+      const row = Math.floor(i / 2);
+      return {
+        mode: i,
+        x: 42 + col * 476,
+        y: 120 + row * 86,
+        w: 460,
+        h: 72
+      };
+    });
+    const SLIDER_RECT = { x: 48, y: 428, w: 928, h: 48 };
+
+    function renderUIPanel() {
+      const ctx = uiCtx;
+      const W = 1024, H = 768;
+
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+      ctx.beginPath();
+      ctx.roundRect(8, 8, W - 16, H - 16, 28);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 34px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('Visual Impairment Simulator', 44, 66);
+
+      ctx.fillStyle = state.passthrough ? '#38bdf8' : 'rgba(51, 65, 85, 0.9)';
+      ctx.beginPath();
+      ctx.roundRect(PASSTHROUGH_BTN.x, PASSTHROUGH_BTN.y, PASSTHROUGH_BTN.w, PASSTHROUGH_BTN.h, 14);
+      ctx.fill();
+      ctx.strokeStyle = state.passthrough ? '#ffffff' : 'rgba(125, 211, 252, 0.5)';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = state.passthrough ? '#0f172a' : '#7dd3fc';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        state.passthrough ? 'Passthrough: ON' : 'Passthrough: OFF',
+        PASSTHROUGH_BTN.x + PASSTHROUGH_BTN.w / 2,
+        PASSTHROUGH_BTN.y + 39
+      );
+
+      UI_BUTTONS.forEach((btn, idx) => {
+        const cond = CONDITIONS[idx];
+        const active = state.mode === idx;
+        ctx.fillStyle = active ? cond.color : 'rgba(51, 65, 85, 0.85)';
+        ctx.beginPath();
+        ctx.roundRect(btn.x, btn.y, btn.w, btn.h, 14);
+        ctx.fill();
+        if (active) {
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 4;
+          ctx.stroke();
+        }
+        ctx.fillStyle = active ? '#0f172a' : '#f1f5f9';
+        ctx.font = 'bold 26px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(`${idx}: ${cond.name}`, btn.x + 20, btn.y + 45);
+      });
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = 'bold 26px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(`Condition Severity: ${Math.round(state.severity * 100)}%`, 48, 412);
+
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.roundRect(SLIDER_RECT.x, SLIDER_RECT.y + 14, SLIDER_RECT.w, 20, 10);
+      ctx.fill();
+
+      const fillW = Math.max(20, SLIDER_RECT.w * state.severity);
+      ctx.fillStyle = CONDITIONS[state.mode].color;
+      ctx.beginPath();
+      ctx.roundRect(SLIDER_RECT.x, SLIDER_RECT.y + 14, fillW, 20, 10);
+      ctx.fill();
+
+      const knobX = SLIDER_RECT.x + SLIDER_RECT.w * state.severity;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(knobX, SLIDER_RECT.y + 24, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(30, 41, 59, 0.9)';
+      ctx.beginPath();
+      ctx.roundRect(42, 500, W - 84, 190, 18);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = CONDITIONS[state.mode].color;
+      ctx.font = 'bold 26px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(CONDITIONS[state.mode].name, 66, 540);
+
+      ctx.fillStyle = '#e2e8f0';
+      ctx.font = '23px sans-serif';
+      const words = CONDITIONS[state.mode].description.split(' ');
+      let line = '';
+      let y = 578;
+      for (const word of words) {
+        const test = line + word + ' ';
+        if (ctx.measureText(test).width > W - 136) {
+          ctx.fillText(line, 66, y);
+          line = word + ' ';
+          y += 32;
+        } else {
+          line = test;
+        }
+      }
+      if (line) ctx.fillText(line, 66, y);
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '20px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Quest 3: Right Trigger on Left-Hand Menu • A/X Cycle • Sticks Move/Turn', W / 2, 728);
+
+      uiTexture.needsUpdate = true;
+    }
+
+    function applyPassthroughVisuals(enabled) {
+      state.passthrough = enabled;
+      if (enabled) {
+        envGroup.visible = false;
+        scene.background = null;
+        scene.fog = null;
+        renderer.setClearColor(0x000000, 0);
+        if (ambientAudio) ambientAudio.setVolume(0);
+      } else {
+        envGroup.visible = true;
+        scene.background = skyColor;
+        scene.fog = streetFog;
+        renderer.setClearColor(0x8ecae6, 1);
+        if (ambientAudio) ambientAudio.setVolume(0.14);
+      }
+      renderUIPanel();
+    }
+
+    xrEnterBtn.addEventListener('click', async () => {
+      if (!('xr' in navigator)) return;
+      try {
+        const session = await navigator.xr.requestSession('immersive-ar', {
+          optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+        });
+        applyPassthroughVisuals(false);
+        await renderer.xr.setSession(session);
+      } catch (err) {
+        console.warn('immersive-ar failed, trying immersive-vr:', err);
+        const session = await navigator.xr.requestSession('immersive-vr', {
+          optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking']
+        });
+        applyPassthroughVisuals(false);
+        await renderer.xr.setSession(session);
+      }
+    });
+
+    function togglePassthrough() {
+      applyPassthroughVisuals(!state.passthrough);
+    }
+
+    function setMode(newMode) {
+      state.mode = ((newMode % CONDITIONS.length) + CONDITIONS.length) % CONDITIONS.length;
+      state.targetWeights = CONDITIONS.map((_, i) => (i === state.mode ? 1 : 0));
+      document.getElementById('hud-mode').textContent = `${state.mode}: ${CONDITIONS[state.mode].name}`;
+      renderUIPanel();
+    }
+
+    function setSeverity(val) {
+      state.severity = THREE.MathUtils.clamp(val, 0, 1);
+      visorUniforms.uSeverity.value = state.severity;
+      document.getElementById('hud-sev').textContent = `${Math.round(state.severity * 100)}%`;
+      renderUIPanel();
+    }
+
+    renderUIPanel();
+
+    // =========================================================================
+    // 7. QUEST 3 CONTROLLERS, LASER RAYCASTING, TELEPORT & SNAP TURN
+    // =========================================================================
+    const controllerModelFactory = new XRControllerModelFactory();
+    const controllers = [];
+    let leftController = null;
+    const tempMatrix = new THREE.Matrix4();
+    const raycaster = new THREE.Raycaster();
+
+    const teleportMarker = new THREE.Mesh(
+      new THREE.RingGeometry(0.22, 0.30, 32),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide })
+    );
+    teleportMarker.rotation.x = -Math.PI / 2;
+    teleportMarker.visible = false;
+    scene.add(teleportMarker);
+
+    const arcPoints = [];
+    for (let i = 0; i <= 20; i++) arcPoints.push(new THREE.Vector3());
+    const arcGeo = new THREE.BufferGeometry().setFromPoints(arcPoints);
+    const arcLine = new THREE.Line(arcGeo, new THREE.LineBasicMaterial({ color: 0x38bdf8 }));
+    arcLine.visible = false;
+    scene.add(arcLine);
+
+    function handleUIHit(uv, isDrag) {
+      const cx = uv.x * uiCanvas.width;
+      const cy = (1 - uv.y) * uiCanvas.height;
+
+      if (!isDrag) {
+        if (
+          cx >= PASSTHROUGH_BTN.x &&
+          cx <= PASSTHROUGH_BTN.x + PASSTHROUGH_BTN.w &&
+          cy >= PASSTHROUGH_BTN.y &&
+          cy <= PASSTHROUGH_BTN.y + PASSTHROUGH_BTN.h
+        ) {
+          togglePassthrough();
+          return true;
+        }
+
+        for (const btn of UI_BUTTONS) {
+          if (cx >= btn.x && cx <= btn.x + btn.w && cy >= btn.y && cy <= btn.y + btn.h) {
+            setMode(btn.mode);
+            return true;
+          }
+        }
+      }
+
+      if (
+        cx >= SLIDER_RECT.x - 20 &&
+        cx <= SLIDER_RECT.x + SLIDER_RECT.w + 20 &&
+        cy >= SLIDER_RECT.y - 16 &&
+        cy <= SLIDER_RECT.y + SLIDER_RECT.h + 16
+      ) {
+        const norm = (cx - SLIDER_RECT.x) / SLIDER_RECT.w;
+        setSeverity(norm);
+        return true;
+      }
+      return false;
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const controller = renderer.xr.getController(i);
+      controller.userData = {
+        index: i,
+        handedness: null,
+        selecting: false,
+        prevAButton: false,
+        snapReady: true,
+        teleporting: false,
+        teleportTarget: new THREE.Vector3()
+      };
+
+      const lineGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0, -5)
+      ]);
+      const line = new THREE.Line(
+        lineGeo,
+        new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.85 })
+      );
+      controller.add(line);
+      controller.userData.line = line;
+
+      const dot = new THREE.Mesh(
+        new THREE.SphereGeometry(0.014, 12, 12),
+        new THREE.MeshBasicMaterial({ color: 0xffffff })
+      );
+      dot.visible = false;
+      controller.add(dot);
+      controller.userData.dot = dot;
+
+      controller.addEventListener('connected', (event) => {
+        controller.userData.handedness = event.data.handedness;
+        if (event.data.handedness === 'left') {
+          leftController = controller;
+          line.visible = false;
+          if (state.isPresenting) {
+            attachMenuToLeftController(controller);
+          }
+        } else {
+          line.visible = true;
+        }
+      });
+
+      controller.addEventListener('selectstart', () => {
+        controller.userData.selecting = true;
+        tempMatrix.identity().extractRotation(controller.matrixWorld);
+        raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
+        raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+        const hits = raycaster.intersectObject(uiPanel);
+        if (hits.length > 0 && hits[0].uv) {
+          handleUIHit(hits[0].uv, false);
+        }
+      });
+
+      controller.addEventListener('selectend', () => {
+        controller.userData.selecting = false;
+      });
+
+      playerRig.add(controller);
+      controllers.push(controller);
+
+      const grip = renderer.xr.getControllerGrip(i);
+      grip.add(controllerModelFactory.createControllerModel(grip));
+      playerRig.add(grip);
+    }
+
+    renderer.xr.addEventListener('sessionstart', () => {
+      state.isPresenting = true;
+      controls.enabled = false;
+      camera.position.set(0, 0, 0);
+      document.getElementById('desktop-hud').style.display = 'none';
+      xrEnterBtn.style.display = 'none';
+      unlockAndStartAudio();
+      if (leftController) {
+        attachMenuToLeftController(leftController);
+      } else {
+        attachMenuToLeftController(controllers[0]);
+      }
+    });
+
+    renderer.xr.addEventListener('sessionend', () => {
+      state.isPresenting = false;
+      controls.enabled = true;
+      camera.position.set(0, 1.65, 0);
+      document.getElementById('desktop-hud').style.display = 'block';
+      if (!fallbackVRButton) xrEnterBtn.style.display = 'block';
+      applyPassthroughVisuals(false);
+      placeMenuOnDesktop();
+    });
+
+    // =========================================================================
+    // 8. DESKTOP FALLBACK CONTROLS
+    // =========================================================================
+    window.addEventListener('keydown', (e) => {
+      if (e.key >= '0' && e.key <= '5') {
+        setMode(parseInt(e.key, 10));
+      } else if (e.key === '[' || e.key === '-') {
+        setSeverity(state.severity - 0.1);
+      } else if (e.key === ']' || e.key === '=' || e.key === '+') {
+        setSeverity(state.severity + 0.1);
+      } else if (e.key === 'm' || e.key === 'M') {
+        state.muted = !state.muted;
+        if (audioListener) audioListener.setMasterVolume(state.muted ? 0 : 1);
+      }
+    });
+
+    const mouseNDC = new THREE.Vector2();
+    let mouseDownOnUI = false;
+
+    function raycastMouseUI(e, isDrag) {
+      mouseNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
+      mouseNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(mouseNDC, camera);
+      const hits = raycaster.intersectObject(uiPanel);
+      if (hits.length > 0 && hits[0].uv) {
+        return handleUIHit(hits[0].uv, isDrag);
+      }
+      return false;
+    }
+
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      if (state.isPresenting) return;
+      if (raycastMouseUI(e, false)) {
+        mouseDownOnUI = true;
+        controls.enabled = false;
+      }
+    });
+
+    renderer.domElement.addEventListener('pointermove', (e) => {
+      if (state.isPresenting || !mouseDownOnUI) return;
+      raycastMouseUI(e, true);
+    });
+
+    window.addEventListener('pointerup', () => {
+      if (mouseDownOnUI) {
+        mouseDownOnUI = false;
+        if (!state.isPresenting) controls.enabled = true;
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // =========================================================================
+    // 9. ANIMATION, SNAPPY HEAD-LAG FLOATERS, AUDIO & TRAFFIC LOOP
+    // =========================================================================
+    let lastTime = performance.now();
+    const headDir = new THREE.Vector3();
+    let prevHeadYaw = null;
+    let prevHeadPitch = null;
+    const floaterLag = new THREE.Vector2(0, 0);
+    const floaterVel = new THREE.Vector2(0, 0);
+
+    function updateHeadFloaterLag(dt) {
+      camera.getWorldDirection(headDir);
+      const yaw = Math.atan2(-headDir.x, -headDir.z);
+      const pitch = Math.asin(THREE.MathUtils.clamp(headDir.y, -0.999, 0.999));
+
+      if (prevHeadYaw !== null) {
+        let dYaw = yaw - prevHeadYaw;
+        if (dYaw > Math.PI) dYaw -= Math.PI * 2;
+        if (dYaw < -Math.PI) dYaw += Math.PI * 2;
+        const dPitch = pitch - prevHeadPitch;
+
+        floaterLag.x = THREE.MathUtils.clamp(floaterLag.x + dYaw * 1.15, -0.45, 0.45);
+        floaterLag.y = THREE.MathUtils.clamp(floaterLag.y - dPitch * 1.15, -0.45, 0.45);
+      }
+      prevHeadYaw = yaw;
+      prevHeadPitch = pitch;
+
+      const stiffness = 18.0;
+      const damping = 6.8;
+      const ax = -stiffness * floaterLag.x - damping * floaterVel.x;
+      const ay = -stiffness * floaterLag.y - damping * floaterVel.y;
+      floaterVel.x += ax * dt;
+      floaterVel.y += ay * dt;
+      floaterLag.x += floaterVel.x * dt;
+      floaterLag.y += floaterVel.y * dt;
+
+      visorUniforms.uFloaterOffset.value.copy(floaterLag);
+    }
+
+    function updateXRInputs() {
+      const session = renderer.xr.getSession();
+      if (!session) return;
+
+      let activeArc = false;
+
+      for (const source of session.inputSources) {
+        if (!source.gamepad) continue;
+        const gp = source.gamepad;
+        const isLeft = source.handedness === 'left';
+        const isRight = source.handedness === 'right';
+        const ctrl =
+          controllers.find((c) => c.userData.handedness === source.handedness) ||
+          controllers[isLeft ? 0 : 1] ||
+          controllers[0];
+
+        const aPressed = gp.buttons[4] && gp.buttons[4].pressed;
+        if (aPressed && !ctrl.userData.prevAButton) {
+          setMode(state.mode + 1);
+        }
+        ctrl.userData.prevAButton = aPressed;
+
+        if (!state.passthrough && isRight && gp.axes.length >= 4) {
+          const rx = gp.axes[2];
+          if (Math.abs(rx) > 0.65 && ctrl.userData.snapReady) {
+            playerRig.rotation.y -= Math.sign(rx) * THREE.MathUtils.degToRad(30);
+            ctrl.userData.snapReady = false;
+          } else if (Math.abs(rx) < 0.25) {
+            ctrl.userData.snapReady = true;
+          }
+        }
+
+        if (!state.passthrough && isLeft && gp.axes.length >= 4) {
+          const ly = gp.axes[3];
+          if (ly < -0.55) {
+            ctrl.userData.teleporting = true;
+            activeArc = true;
+
+            const origin = new THREE.Vector3().setFromMatrixPosition(ctrl.matrixWorld);
+            const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(
+              new THREE.Quaternion().setFromRotationMatrix(
+                tempMatrix.identity().extractRotation(ctrl.matrixWorld)
+              )
+            );
+            const vel = dir.multiplyScalar(7.5);
+            const g = new THREE.Vector3(0, -9.8, 0);
+
+            let hitFound = false;
+            let prevP = origin.clone();
+            const posAttr = arcGeo.attributes.position;
+
+            for (let s = 0; s <= 20; s++) {
+              const t = s * 0.075;
+              const p = origin.clone().addScaledVector(vel, t).addScaledVector(g, 0.5 * t * t);
+              posAttr.setXYZ(s, p.x, p.y, p.z);
+
+              if (!hitFound && s > 0) {
+                const segDir = p.clone().sub(prevP);
+                const segLen = segDir.length();
+                raycaster.set(prevP, segDir.normalize());
+                raycaster.far = segLen;
+                const hits = raycaster.intersectObjects(teleportables);
+                if (hits.length > 0) {
+                  hitFound = true;
+                  ctrl.userData.teleportTarget.copy(hits[0].point);
+                  teleportMarker.position.copy(hits[0].point);
+                  teleportMarker.position.y += 0.02;
+                }
+                raycaster.far = Infinity;
+              }
+              prevP.copy(p);
+            }
+            posAttr.needsUpdate = true;
+            arcLine.visible = true;
+            teleportMarker.visible = hitFound;
+          } else if (ctrl.userData.teleporting) {
+            ctrl.userData.teleporting = false;
+            if (teleportMarker.visible) {
+              const headOffset = new THREE.Vector3(camera.position.x, 0, camera.position.z);
+              headOffset.applyAxisAngle(new THREE.Vector3(0, 1, 0), playerRig.rotation.y);
+              playerRig.position.copy(ctrl.userData.teleportTarget).sub(headOffset);
+            }
+          }
+        }
+      }
+
+      if (!activeArc) {
+        arcLine.visible = false;
+        teleportMarker.visible = false;
+      }
+
+      for (const ctrl of controllers) {
+        if (ctrl.userData.handedness === 'left') {
+          ctrl.userData.dot.visible = false;
+          continue;
+        }
+        tempMatrix.identity().extractRotation(ctrl.matrixWorld);
+        raycaster.ray.origin.setFromMatrixPosition(ctrl.matrixWorld);
+        raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+        const hits = raycaster.intersectObject(uiPanel);
+
+        if (hits.length > 0) {
+          const dist = hits[0].distance;
+          ctrl.userData.line.scale.z = dist / 5.0;
+          ctrl.userData.dot.visible = true;
+          ctrl.userData.dot.position.set(0, 0, -dist);
+          if (ctrl.userData.selecting && hits[0].uv) {
+            handleUIHit(hits[0].uv, true);
+          }
+        } else {
+          ctrl.userData.line.scale.z = 1.0;
+          ctrl.userData.dot.visible = false;
+        }
+      }
+    }
+
+    renderer.setAnimationLoop((now) => {
+      const dt = Math.min((now - lastTime) * 0.001, 0.1);
+      lastTime = now;
+      const elapsed = now * 0.001;
+
+      const lerpSpeed = 1.0 - Math.exp(-8.0 * dt);
+      for (let i = 0; i < 6; i++) {
+        state.weights[i] += (state.targetWeights[i] - state.weights[i]) * lerpSpeed;
+        if (Math.abs(state.targetWeights[i] - state.weights[i]) < 0.004) {
+          state.weights[i] = state.targetWeights[i];
+        }
+        visorUniforms.uWeights.value[i] = state.weights[i];
+      }
+      visorUniforms.uTime.value = elapsed;
+      sharedColorBlindUniform.value = state.weights[5] * state.severity;
+
+      updateHeadFloaterLag(dt);
+
+      if (!state.passthrough) {
+        const cyclePos = elapsed % 44.0;
+        const wantPedGreen = cyclePos >= 33.0;
+
+        let anyCarInCrosswalk = false;
+        for (const v of vehicles) {
+          if (!v.isBike && Math.abs(v.x) < 2.8 + v.halfLen) {
+            anyCarInCrosswalk = true;
+            break;
+          }
+        }
+
+        const isPedGreen = wantPedGreen && !anyCarInCrosswalk;
+        const isFlashingPhase = isPedGreen && cyclePos >= 40.5;
+        const flashOn = !isFlashingPhase || (Math.floor((cyclePos - 40.5) * 4.0) % 2 === 0);
+
+        redLampMat.color.setHex(isPedGreen ? 0x3a0d0d : 0xff2222);
+        greenLampMat.color.setHex(isPedGreen && flashOn ? 0x22ff55 : 0x0b3314);
+
+        for (const v of vehicles) {
+          let targetSpd = v.maxSpeed;
+
+          if (!v.isBike && wantPedGreen) {
+            const distToStop = (v.stopLineX - v.x) * v.dir - v.halfLen;
+            if (distToStop >= -0.3 && distToStop <= 22.0) {
+              const remaining = Math.max(0, distToStop - 0.4);
+              targetSpd = remaining <= 0.05 ? 0.0 : Math.min(targetSpd, Math.sqrt(2.0 * 4.8 * remaining));
+            }
+          }
+
+          for (const other of vehicles) {
+            if (other === v || other.laneZ !== v.laneZ) continue;
+            const gap = (other.x - v.x) * v.dir - (v.halfLen + other.halfLen);
+            const minGap = v.isBike ? 1.8 : 2.5;
+            const lookAhead = v.isBike ? 5.0 : 18.0;
+            if (gap > 0 && gap < lookAhead) {
+              const rem = Math.max(0, gap - minGap);
+              const followSpd = rem <= 0.05 ? 0.0 : Math.sqrt(2.0 * 5.0 * rem);
+              targetSpd = Math.min(targetSpd, followSpd);
+            }
+          }
+
+          const rate = targetSpd < v.speed ? 8.0 : 3.2;
+          v.speed += (targetSpd - v.speed) * (1.0 - Math.exp(-rate * dt));
+          v.x += v.dir * v.speed * dt;
+
+          if (v.dir > 0 && v.x > WRAP_HALF) v.x = -WRAP_HALF;
+          if (v.dir < 0 && v.x < -WRAP_HALF) v.x = WRAP_HALF;
+          v.mesh.position.x = v.x;
+
+          if (v.sound && audioStarted) {
+            const normSpd = THREE.MathUtils.clamp(v.speed / v.maxSpeed, 0, 1);
+            if (v.isBike) {
+              v.sound.setVolume(0.055 * normSpd);
+              v.sound.setPlaybackRate(0.85 + 0.3 * normSpd);
+            } else if (v.vehicleType === 'truck') {
+              v.sound.setVolume(0.12 + 0.32 * normSpd);
+              v.sound.setPlaybackRate(0.65 + 0.45 * normSpd);
+            } else {
+              v.sound.setVolume(0.07 + 0.25 * normSpd);
+              v.sound.setPlaybackRate(0.65 + 0.45 * normSpd);
+            }
+          }
+        }
+      } else if (audioStarted) {
+        for (const v of vehicles) {
+          if (v.sound) v.sound.setVolume(0);
+        }
+      }
+
+      if (state.isPresenting) {
+        updateXRInputs();
+      } else {
+        controls.update();
+      }
+
+      renderer.render(scene, camera);
+    });
+  </script>
+</body>
+</html>
