@@ -1,0 +1,17 @@
+{
+  "name": "WebXR Hub",
+  "short_name": "WebXR",
+  "start_url": "/webxr-hub/index.html",
+  "scope": "/webxr-hub/",
+  "display": "standalone",
+  "background_color": "#0b0f19",
+  "theme_color": "#0b0f19",
+  "icons": [
+    {
+      "src": "https://jordi-hva.github.io/FO-VR-PD/icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
